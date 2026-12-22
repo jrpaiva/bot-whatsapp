@@ -68,3 +68,33 @@ Se já havia sessão quebrada, escaneie o QR novamente. A versão antiga restaur
 - Eventos `groups.update` não aparecem mais no log por padrão; ative com `DEBUG_GROUP_EVENTS=true` se precisar debugar grupos.
 - Listagem de grupos usa cache de 30 minutos e não chama o WhatsApp a cada 15 segundos.
 - Se o WhatsApp retornar `rate-overlimit` ao listar grupos, o bot usa o cache local e registra no máximo um aviso a cada 10 minutos.
+
+## v4.1 — IA orquestradora (opcional)
+
+Tudo vem desligado. Sem as variáveis abaixo, o bot funciona igual à versão anterior. Medido localmente: 94 MB de RSS parado, igual à v4.0.13.
+
+### Proteção do painel
+
+- `PANEL_AUTH=true` passa a exigir token em todas as rotas `/api/*`. A `/api/health` continua aberta para o Uptime Robot.
+- O token é o `PANEL_TOKEN` ou, se ele estiver vazio, o `MCP_AUTH_TOKEN`.
+- O painel pede o token uma vez e guarda no navegador (`localStorage`).
+
+### Mensagens recebidas para um webhook (ex.: n8n)
+
+- `INBOUND_WEBHOOK_URL`: URL que recebe um `POST` com JSON.
+- **Quem pode mandar** é escolhido no painel, no card "IA: quem pode mandar comandos": só os números da lista, todos os números ou ninguém. Fica salvo no config, que também vai para o Supabase. O 55 é colocado sozinho, e o número vale com ou sem o 9. Enquanto nada for salvo no painel, vale `INBOUND_ALLOWED_NUMBERS` (números separados por vírgula; vazio = nada é encaminhado). API: `GET/POST /api/entrada {modo, numeros, grupos}`. Se o WhatsApp mandar o seu número como LID, o log mostra `Entrada ignorada ... <número>`: acrescente esse número à lista.
+- `INBOUND_WEBHOOK_SECRET`: vai no cabeçalho `X-Webhook-Secret`, para o n8n conferir.
+- `INBOUND_ALLOW_GROUPS=true` também encaminha o que esses números mandarem em grupos.
+- Os comandos `!ping`, `!echo`, `!status` e `menu` continuam sendo respondidos pelo bot e não vão para o webhook.
+- O áudio vai em base64 em `audio.base64` (até `INBOUND_AUDIO_MAX_BYTES`, padrão 2 MB) e não fica guardado no bot.
+
+```json
+{ "id": "...", "chatJid": "55...@s.whatsapp.net", "isGroup": false, "remetente": ["55..."],
+  "pushName": "...", "timestamp": 1797940000, "tipo": "audio", "texto": "",
+  "audio": { "mimetype": "audio/ogg; codecs=opus", "segundos": 4, "ptt": true, "bytes": 12000, "base64": "..." } }
+```
+
+### Ferramentas novas no MCP
+
+- `enviar_mensagem_contato { numero, mensagem }`: texto para um contato. O `numero` aceita o `chatJid` recebido no webhook.
+- `enviar_audio { destino, audioBase64 | audioUrl, mimetype?, ptt? }`: manda uma mensagem de voz (ogg/opus, `ptt` padrão `true`) para um número, `chatJid`, id de grupo ou nome de grupo. Limite: `AUDIO_SEND_MAX_BYTES` (padrão 5 MB).

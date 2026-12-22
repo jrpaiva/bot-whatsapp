@@ -45,6 +45,19 @@ const GROUPS_FETCH_MIN_INTERVAL_MS = Number(process.env.GROUPS_FETCH_MIN_INTERVA
 const GROUPS_RATE_LIMIT_LOG_MS = Number(process.env.GROUPS_RATE_LIMIT_LOG_MS || 10 * 60 * 1000);
 const SESSION_BACKUP_ONLY_ON_CHANGE = String(process.env.SESSION_BACKUP_ONLY_ON_CHANGE || 'true').toLowerCase() !== 'false';
 
+// IA orquestradora (tudo desligado por padrão: sem estas variáveis o bot funciona como antes)
+// PANEL_AUTH=true exige token nas rotas /api/* (exceto /api/health). Token: PANEL_TOKEN ou, se vazio, MCP_AUTH_TOKEN.
+const PANEL_AUTH = String(process.env.PANEL_AUTH || 'false').toLowerCase() === 'true';
+const PANEL_TOKEN = process.env.PANEL_TOKEN || process.env.MCP_AUTH_TOKEN || '';
+// Encaminha mensagens recebidas de números permitidos para um webhook (ex.: n8n).
+const INBOUND_WEBHOOK_URL = process.env.INBOUND_WEBHOOK_URL || '';
+const INBOUND_WEBHOOK_SECRET = process.env.INBOUND_WEBHOOK_SECRET || '';
+const INBOUND_ALLOWED = String(process.env.INBOUND_ALLOWED_NUMBERS || '').split(/[\s,;]+/).map(v => v.replace(/\D/g, '')).filter(Boolean);
+const INBOUND_ALLOW_GROUPS = String(process.env.INBOUND_ALLOW_GROUPS || 'false').toLowerCase() === 'true';
+const INBOUND_AUDIO_MAX_BYTES = Number(process.env.INBOUND_AUDIO_MAX_BYTES || 2 * 1024 * 1024);
+const INBOUND_TIMEOUT_MS = Number(process.env.INBOUND_TIMEOUT_MS || 20000);
+const AUDIO_SEND_MAX_BYTES = Number(process.env.AUDIO_SEND_MAX_BYTES || 5 * 1024 * 1024);
+
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '';
 const supabase = SUPABASE_URL && SUPABASE_KEY ? createClient(SUPABASE_URL, SUPABASE_KEY, { realtime: { transport: WebSocket } }) : null;
@@ -55,6 +68,19 @@ const SUPABASE_PREDEF_PATH = process.env.SUPABASE_PREDEFINIDAS_PATH || 'predefin
 
 app.use(express.json({ limit: '10mb' }));
 app.use(express.static('public'));
+
+const tokenOk = (got, want) => {
+    const a = Buffer.from(String(got || '')), b = Buffer.from(String(want || ''));
+    return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+// Rotas /api/* com token opcional. /api/health fica aberta para o Uptime Robot.
+app.use('/api', (req, res, next) => {
+    if (!PANEL_AUTH || req.path === '/health') return next();
+    if (!PANEL_TOKEN) return res.status(503).json({ ok: false, msg: 'PANEL_AUTH ligado, mas PANEL_TOKEN/MCP_AUTH_TOKEN vazio.' });
+    const t = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(req.headers['x-panel-token'] || '');
+    if (!tokenOk(t, PANEL_TOKEN)) return res.status(401).json({ ok: false, msg: 'Token do painel inválido.' });
+    next();
+});
 
 const mkdir = p => { if (!fs.existsSync(p)) fs.mkdirSync(p, { recursive: true }); };
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -105,6 +131,7 @@ let makeWASocket = null;
 let useMultiFileAuthState = null;
 let fetchLatestBaileysVersion = null;
 let makeCacheableSignalKeyStore = null;
+let downloadMediaMessage = null;
 let baileysPackageVersion = '';
 
 async function loadBaileys() {
@@ -134,6 +161,7 @@ async function loadBaileys() {
     useMultiFileAuthState = firstFn(...roots.map(m => m.useMultiFileAuthState));
     fetchLatestBaileysVersion = firstFn(...roots.map(m => m.fetchLatestBaileysVersion));
     makeCacheableSignalKeyStore = firstFn(...roots.map(m => m.makeCacheableSignalKeyStore));
+    downloadMediaMessage = firstFn(...roots.map(m => m.downloadMediaMessage));
     try {
         const pkg = require('@whiskeysockets/baileys/package.json');
         baileysPackageVersion = pkg?.version || '';
@@ -603,7 +631,7 @@ async function iniciarBot() {
 
             sock.ev.on('messages.upsert', async ev => {
                 if (DEBUG_SEND && ev?.messages?.length) log('Debug', `messages.upsert tipo=${ev.type || '?'} qtd=${ev.messages.length}`);
-                for (const msg of ev.messages || []) await handleIncomingMessage(msg).catch(e => log('Erro', 'Mensagem recebida', errMsg(e)));
+                for (const msg of ev.messages || []) await handleIncomingMessage(msg, ev.type).catch(e => log('Erro', 'Mensagem recebida', errMsg(e)));
             });
 
             sock.ev.on('messages.update', updates => {
@@ -653,13 +681,105 @@ function unwrapText(msg) {
     const m = msg.message || {};
     return m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || m.videoMessage?.caption || '';
 }
-async function handleIncomingMessage(msg) {
+async function handleIncomingMessage(msg, upsertType = 'notify') {
     if (!msg || msg.key?.fromMe) return;
     const fromJid = msg.key?.remoteJid || '';
     const isGroup = fromJid.endsWith('@g.us');
     const text = sanitize(unwrapText(msg));
-    if (!text) return;
+    if (await handleCommand(fromJid, isGroup, text)) return;
+    if (upsertType === 'notify') forwardInbound(msg, text).catch(e => log('Erro', 'Webhook de entrada', errMsg(e)));
+}
+
+// Números (só dígitos) que identificam quem mandou: JID, participante e, se houver, o número real por trás do LID.
+const senderDigits = msg => {
+    const k = msg.key || {};
+    return [...new Set([k.participant, k.remoteJid, k.senderPn, k.participantPn, k.senderLid, k.participantLid]
+        .filter(Boolean).map(j => String(j).split('@')[0].split(':')[0].replace(/\D/g, '')).filter(Boolean))];
+};
+// Número em dígitos; celular do Brasil sem DDI (10 ou 11 dígitos) ganha o 55.
+const normNumero = v => {
+    const d = String(v || '').replace(/\D/g, '');
+    return (d.length === 10 || d.length === 11) ? `55${d}` : d;
+};
+// O WhatsApp às vezes usa o celular brasileiro sem o 9 (55 DD 8 dígitos): aceita as duas formas.
+const variantesNumero = d => {
+    const out = new Set([d]);
+    const m = /^55(\d{2})(9?)(\d{8})$/.exec(d);
+    if (m) { out.add(`55${m[1]}${m[3]}`); out.add(`55${m[1]}9${m[3]}`); }
+    return [...out];
+};
+// Regras de entrada: o que foi salvo no painel vale mais que as variáveis de ambiente.
+const entradaCfg = () => {
+    const e = config?.entrada && typeof config.entrada === 'object' ? config.entrada : null;
+    const numeros = (e ? e.numeros : INBOUND_ALLOWED) || [];
+    return {
+        origem: e ? 'painel' : 'ambiente',
+        modo: e?.modo === 'todos' ? 'todos' : (e?.modo === 'desligado' ? 'desligado' : 'lista'),
+        numeros: [...new Set(numeros.map(normNumero).filter(Boolean))],
+        grupos: e ? e.grupos === true : INBOUND_ALLOW_GROUPS,
+        webhookConfigurado: Boolean(INBOUND_WEBHOOK_URL)
+    };
+};
+const normEntrada = e => {
+    const v = e && typeof e === 'object' ? e : {};
+    const nums = Array.isArray(v.numeros) ? v.numeros : String(v.numeros || '').split(/[\s,;]+/);
+    return { modo: ['todos', 'desligado'].includes(v.modo) ? v.modo : 'lista', numeros: [...new Set(nums.map(normNumero).filter(d => d.length >= 8))].slice(0, 50), grupos: v.grupos === true };
+};
+let lastInboundRejectLogAt = 0;
+async function forwardInbound(msg, text) {
+    if (!INBOUND_WEBHOOK_URL) return;
+    const regra = entradaCfg();
+    if (regra.modo === 'desligado') return;
+    const fromJid = msg.key?.remoteJid || '';
+    const isGroup = fromJid.endsWith('@g.us');
+    if (isGroup && !regra.grupos) return;
+    if (fromJid === 'status@broadcast' || fromJid.endsWith('@newsletter')) return;
+    const ids = senderDigits(msg);
+    const permitidos = new Set(regra.numeros.flatMap(variantesNumero));
+    if (regra.modo !== 'todos' && !ids.some(d => permitidos.has(d))) {
+        // Registra de vez em quando, para descobrir o LID do seu número sem encher o log.
+        if (DEBUG_SEND && Date.now() - lastInboundRejectLogAt > 60000) { lastInboundRejectLogAt = Date.now(); log('Debug', `Entrada ignorada (remetente fora da lista de números): ${ids.join(',')}`); }
+        return;
+    }
+    const raw = msg.message || {};
+    const m = raw.ephemeralMessage?.message || raw.viewOnceMessage?.message || raw.viewOnceMessageV2?.message || raw;
+    if (!text) text = sanitize(m.conversation || m.extendedTextMessage?.text || '');
+    const audio = m.audioMessage;
+    if (!text && !audio) return; // figurinhas, reações etc. não interessam ao agente
+    const payload = {
+        id: msg.key?.id || '', chatJid: fromJid, isGroup, remetente: ids, pushName: msg.pushName || '',
+        timestamp: Number(msg.messageTimestamp || 0) || Math.floor(Date.now() / 1000),
+        tipo: audio ? 'audio' : 'texto', texto: text || ''
+    };
+    if (audio) {
+        const size = Number(audio.fileLength || 0);
+        payload.audio = { mimetype: audio.mimetype || 'audio/ogg; codecs=opus', segundos: Number(audio.seconds || 0), ptt: audio.ptt === true, bytes: size };
+        if (size > INBOUND_AUDIO_MAX_BYTES) payload.audio.erro = `Áudio maior que ${INBOUND_AUDIO_MAX_BYTES} bytes`;
+        else if (typeof downloadMediaMessage !== 'function') payload.audio.erro = 'downloadMediaMessage indisponível';
+        else {
+            try {
+                const buf = await withTimeout(downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: client?.updateMediaMessage }), INBOUND_TIMEOUT_MS, 'baixar áudio');
+                payload.audio.base64 = buf.toString('base64');
+                payload.audio.bytes = buf.length;
+            } catch (e) { payload.audio.erro = errMsg(e); }
+        }
+    }
+    const headers = { 'Content-Type': 'application/json' };
+    if (INBOUND_WEBHOOK_SECRET) headers['X-Webhook-Secret'] = INBOUND_WEBHOOK_SECRET;
+    const r = await fetch(INBOUND_WEBHOOK_URL, { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(INBOUND_TIMEOUT_MS) });
+    log('Bot', `Entrada encaminhada ao webhook (${payload.tipo}) — HTTP ${r.status}`);
+    r.body?.cancel?.().catch?.(() => {});
+}
+
+async function handleCommand(fromJid, isGroup, text) {
+    if (!text) return false;
     const lower = text.toLowerCase();
+    const cmd = lower === '!ping' || lower.startsWith('!echo ') || lower === '!status' || lower === '!bot' || (!isGroup && ['menu', '!menu', 'help', '!help'].includes(lower));
+    if (!cmd) return false;
+    await handleCommandText(fromJid, isGroup, text, lower);
+    return true;
+}
+async function handleCommandText(fromJid, isGroup, text, lower) {
     if (lower === '!ping') return sendText(fromJid, '🏓 Pong!');
     if (lower.startsWith('!echo ')) return sendText(fromJid, text.slice(6));
     if (lower === '!status' || lower === '!bot') {
@@ -861,7 +981,58 @@ const mcpTools = () => [
     { name: 'salvar_sessao', description: 'Salva sessão no Supabase', inputSchema: { type: 'object', properties: {} } },
     { name: 'restaurar_sessao', description: 'Restaura sessão do Supabase', inputSchema: { type: 'object', properties: {} } },
     { name: 'excluir_sessao', description: 'Exclui sessão', inputSchema: { type: 'object', properties: {} } },
+    { name: 'enviar_mensagem_contato', description: 'Envia mensagem de texto para um contato (número com DDI e DDD, ex.: 5599999999999) ou para um chatJid recebido no webhook', inputSchema: { type: 'object', properties: { numero: { type: 'string' }, mensagem: { type: 'string' } }, required: ['numero', 'mensagem'] } },
+    { name: 'enviar_audio', description: 'Envia áudio (ogg/opus) como mensagem de voz. destino: número, chatJid, id do grupo ou nome do grupo. Use audioBase64 ou audioUrl.', inputSchema: { type: 'object', properties: { destino: { type: 'string' }, audioBase64: { type: 'string' }, audioUrl: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' } }, required: ['destino'] } },
 ];
+
+// Destino livre: JID completo, número (contato) ou nome/id de grupo.
+async function resolveDestino(destino) {
+    const d = String(destino || '').trim();
+    if (!d) throw new Error('Destino vazio');
+    if (/@(s\.whatsapp\.net|g\.us|lid)$/.test(d)) return { jid: d, nome: d };
+    if (/^\+?[\d\s().-]{10,20}$/.test(d) && !d.includes('-')) return { jid: toUserJid(d), nome: d };
+    const groups = await listGroups();
+    const alvo = d.toLowerCase();
+    const g = groups.find(x => x.id === d || x.id === `${d}@g.us` || x.nome.toLowerCase() === alvo);
+    if (!g) throw new Error(`Grupo "${d}" não encontrado. Grupos: ${groups.map(x => x.nome).join(', ')}`);
+    return { jid: g.id, nome: g.nome };
+}
+async function sendWithRetry(jid, content, label) {
+    if (!client || !botConnected) throw new Error(`Bot não conectado. Estado: ${botStatus}`);
+    let lastErr = null;
+    for (let attempt = 1; attempt <= Math.max(1, SEND_RETRY_ATTEMPTS + 1); attempt++) {
+        try { return await withTimeout(client.sendMessage(jid, content), SEND_TIMEOUT_MS, label); }
+        catch (e) { lastErr = e; if (attempt <= SEND_RETRY_ATTEMPTS) await wait(SEND_RETRY_DELAY_MS); }
+    }
+    throw lastErr;
+}
+async function enviarContato(numero, mensagem) {
+    const msg = sanitize(mensagem);
+    if (!msg) throw new Error('Mensagem vazia');
+    const { jid, nome } = await resolveDestino(numero);
+    if (jid.endsWith('@g.us')) throw new Error('Para grupos use enviar_mensagem_teste');
+    const sent = await sendWithRetry(jid, { text: msg }, 'envio contato');
+    log('WhatsApp', `Mensagem enviada para contato ${nome} — ${msg.length} caracteres`);
+    return { ok: true, destino: jid, id: sent?.key?.id || '' };
+}
+async function enviarAudio(a) {
+    let buf = null;
+    if (a.audioBase64) buf = Buffer.from(String(a.audioBase64).replace(/^data:[^,]*,/, ''), 'base64');
+    else if (a.audioUrl) {
+        const u = new URL(String(a.audioUrl));
+        if (!/^https?:$/.test(u.protocol)) throw new Error('audioUrl precisa ser http(s)');
+        const r = await fetch(u, { signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
+        if (!r.ok) throw new Error(`audioUrl respondeu HTTP ${r.status}`);
+        if (Number(r.headers.get('content-length') || 0) > AUDIO_SEND_MAX_BYTES) throw new Error('Áudio grande demais');
+        buf = Buffer.from(await r.arrayBuffer());
+    } else throw new Error('Informe audioBase64 ou audioUrl');
+    if (!buf.length) throw new Error('Áudio vazio');
+    if (buf.length > AUDIO_SEND_MAX_BYTES) throw new Error(`Áudio maior que ${AUDIO_SEND_MAX_BYTES} bytes`);
+    const { jid, nome } = await resolveDestino(a.destino);
+    const sent = await sendWithRetry(jid, { audio: buf, mimetype: String(a.mimetype || 'audio/ogg; codecs=opus'), ptt: a.ptt !== false }, 'envio áudio');
+    log('WhatsApp', `Áudio enviado para ${nome} — ${buf.length} bytes`);
+    return { ok: true, destino: jid, bytes: buf.length, id: sent?.key?.id || '' };
+}
 const persistCfg = async () => {
     config = normCfg(config); saveCfg(config);
     try { await saveCfgRemote(); } catch (e) { log('Erro', 'Supabase config', errMsg(e)); }
@@ -892,6 +1063,8 @@ async function callMcp(name, args = {}) {
         case 'salvar_sessao': { const r = await saveSessionRemote({ manual: true, reason: 'mcp' }); return { ok: true, ...r }; }
         case 'restaurar_sessao': setTimeout(() => restoreSessionRemote().catch(e => log('Erro', 'Restore', errMsg(e))), 300); return { ok: true, msg: 'Restauração iniciada' };
         case 'excluir_sessao': await delSessionRemote(); await rmrf(AUTH_DIR); setTimeout(() => reiniciarBot(true).catch(e => log('Erro', 'Reinício', errMsg(e))), 300); return { ok: true, msg: 'Sessão limpa' };
+        case 'enviar_mensagem_contato': return await enviarContato(a.numero, a.mensagem);
+        case 'enviar_audio': return await enviarAudio(a);
         default: throw new Error(`Ferramenta desconhecida: ${name}`);
     }
 }
@@ -899,7 +1072,7 @@ const handleMcp = async payload => {
     if (!payload || typeof payload !== 'object') return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Inválido' } };
     const id = payload.id ?? null;
     try {
-        if (payload.method === 'initialize') return { jsonrpc: '2.0', id, result: { protocolVersion: payload.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'bot-whatsapp-mcp-baileys', version: '4.0.6' } } };
+        if (payload.method === 'initialize') return { jsonrpc: '2.0', id, result: { protocolVersion: payload.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'bot-whatsapp-mcp-baileys', version: '4.1.0' } } };
         if (payload.method === 'notifications/initialized') return null;
         if (payload.method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: mcpTools() } };
         if (payload.method === 'tools/call') { const r = await callMcp(payload.params.name, payload.params.arguments); return { jsonrpc: '2.0', id, result: mcpR(r) }; }
@@ -965,8 +1138,18 @@ app.get('/api/status', (req, res) => res.json({
 }));
 app.get('/api/config', (req, res) => res.json(config));
 app.post('/api/config', async (req, res) => {
-    try { config = normCfg(req.body); saveCfg(config); try { await saveCfgRemote(); } catch (e) { log('Erro', 'Supabase', errMsg(e)); } if (botConnected) scheduleAll(); res.json({ ok: true }); }
+    try { const antes = config?.entrada; config = normCfg(req.body); if (antes && !config.entrada) config.entrada = antes; saveCfg(config); try { await saveCfgRemote(); } catch (e) { log('Erro', 'Supabase', errMsg(e)); } if (botConnected) scheduleAll(); res.json({ ok: true }); }
     catch (e) { res.status(500).json({ ok: false, msg: errMsg(e) }); }
+});
+app.get('/api/entrada', (req, res) => res.json({ ok: true, ...entradaCfg() }));
+app.post('/api/entrada', async (req, res) => {
+    try {
+        config = normCfg(config); config.entrada = normEntrada(req.body); saveCfg(config);
+        try { await saveCfgRemote(); } catch (e) { log('Erro', 'Supabase', errMsg(e)); }
+        const r = entradaCfg();
+        log('Config', `Entrada: modo=${r.modo} números=${r.numeros.length} grupos=${r.grupos}`);
+        res.json({ ok: true, ...r });
+    } catch (e) { res.status(500).json({ ok: false, msg: errMsg(e) }); }
 });
 app.post('/api/agendamento', async (req, res) => {
     try {
