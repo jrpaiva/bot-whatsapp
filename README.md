@@ -82,7 +82,7 @@ Tudo vem desligado. Sem as variáveis abaixo, o bot funciona igual à versão an
 ### Mensagens recebidas para um webhook (ex.: n8n)
 
 - `INBOUND_WEBHOOK_URL`: URL que recebe um `POST` com JSON.
-- `INBOUND_ALLOWED_NUMBERS`: números (com DDI) que podem mandar comandos, separados por vírgula. Vazio = nada é encaminhado. Se o WhatsApp mandar o seu número como LID, o log mostra `Entrada ignorada ... <número>`: acrescente esse número à lista.
+- **Quem pode mandar** é escolhido no painel, no card "IA: quem pode mandar comandos": só os números da lista, todos os números ou ninguém. Fica salvo no config, que também vai para o Supabase. O 55 é colocado sozinho, e o número vale com ou sem o 9. Enquanto nada for salvo no painel, vale `INBOUND_ALLOWED_NUMBERS` (números separados por vírgula; vazio = nada é encaminhado). API: `GET/POST /api/entrada {modo, numeros, grupos}`. Se o WhatsApp mandar o seu número como LID, o log mostra `Entrada ignorada ... <número>`: acrescente esse número à lista.
 - `INBOUND_WEBHOOK_SECRET`: vai no cabeçalho `X-Webhook-Secret`, para o n8n conferir.
 - `INBOUND_ALLOW_GROUPS=true` também encaminha o que esses números mandarem em grupos.
 - Os comandos `!ping`, `!echo`, `!status` e `menu` continuam sendo respondidos pelo bot e não vão para o webhook.

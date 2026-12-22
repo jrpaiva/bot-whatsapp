@@ -154,6 +154,15 @@ body::before{content:"";position:fixed;inset:0;background-image:linear-gradient(
     <div class="predef-list" id="predef-list"><div class="muted small">Carregando predefinidas...</div></div>
   </section>
 
+  <section class="panel-card mt-4 p-5">
+    <div class="mb-4 flex items-center justify-between gap-3"><div><h2 class="section-title">IA: quem pode mandar comandos</h2><p class="muted small mt-2">Mensagens destes números vão para o webhook da IA (n8n). Os comandos !ping, !status e menu continuam com o bot.</p></div><span class="muted small" id="entrada-info">Carregando...</span></div>
+    <div class="grid gap-4 lg:grid-cols-3">
+      <div><label class="form-label">Quem pode</label><select class="form-select mt-2" id="entrada-modo" onchange="onEntradaModo()"><option value="lista">Só os números da lista</option><option value="todos">Todos os números (qualquer pessoa)</option><option value="desligado">Ninguém (desligado)</option></select><div class="small mt-2 hidden" id="entrada-alerta" style="color:#f5b041"><i class="bi bi-exclamation-triangle-fill"></i> Qualquer pessoa que mandar mensagem poderá usar a IA, enviar mensagens aos grupos e controlar a casa.</div></div>
+      <div class="lg:col-span-2"><label class="form-label">Números permitidos (com DDD; o 55 é colocado sozinho). Um por linha ou separados por vírgula.</label><textarea class="form-control mt-2 mono" id="entrada-numeros" rows="3" placeholder="99999999999"></textarea></div>
+    </div>
+    <div class="mt-3 flex flex-wrap items-center gap-4"><label class="small"><input type="checkbox" id="entrada-grupos"/> Aceitar também o que esses números mandarem em grupos</label><button class="btn btn-wa" onclick="salvarEntrada()"><i class="bi bi-shield-check"></i> Salvar</button><span class="small" id="entrada-result"></span></div>
+  </section>
+
   <section class="panel-card mt-4 p-5 mb-6">
     <div class="mb-4 flex items-center justify-between gap-3"><h2 class="section-title">Envio manual</h2><span class="muted small">Preview estilo WhatsApp</span></div>
     <div class="grid gap-5 lg:grid-cols-2">
@@ -1078,6 +1087,35 @@ loadConfig();
 loadGrupos(false);
 loadPredefinidas();
 updateManualPreview();
+
+function onEntradaModo() {
+  const modo = document.getElementById('entrada-modo').value;
+  document.getElementById('entrada-alerta').classList.toggle('hidden', modo !== 'todos');
+  document.getElementById('entrada-numeros').disabled = modo !== 'lista';
+}
+function mostrarEntrada(d) {
+  document.getElementById('entrada-modo').value = d.modo || 'lista';
+  document.getElementById('entrada-numeros').value = (d.numeros || []).join('\n');
+  document.getElementById('entrada-grupos').checked = d.grupos === true;
+  document.getElementById('entrada-info').textContent = (d.webhookConfigurado ? 'Webhook configurado' : 'Webhook NÃO configurado (INBOUND_WEBHOOK_URL)') + ' · regras: ' + d.origem;
+  onEntradaModo();
+}
+async function loadEntrada() {
+  try { const r = await fetch('/api/entrada', { cache: 'no-store' }); const d = await r.json(); if (d.ok) mostrarEntrada(d); }
+  catch (e) { document.getElementById('entrada-info').textContent = 'Erro ao carregar'; }
+}
+async function salvarEntrada() {
+  const modo = document.getElementById('entrada-modo').value;
+  if (modo === 'todos' && !confirm('Liberar a IA para qualquer número?')) return;
+  const out = document.getElementById('entrada-result');
+  try {
+    const r = await fetch('/api/entrada', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ modo, numeros: document.getElementById('entrada-numeros').value, grupos: document.getElementById('entrada-grupos').checked }) });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.msg || 'erro');
+    mostrarEntrada(d); out.textContent = 'Salvo.'; out.style.color = '#25d366';
+  } catch (e) { out.textContent = 'Erro: ' + e.message; out.style.color = '#ff6b6b'; }
+}
+loadEntrada();
 
 </script>
 </body>

@@ -696,17 +696,49 @@ const senderDigits = msg => {
     return [...new Set([k.participant, k.remoteJid, k.senderPn, k.participantPn, k.senderLid, k.participantLid]
         .filter(Boolean).map(j => String(j).split('@')[0].split(':')[0].replace(/\D/g, '')).filter(Boolean))];
 };
+// Número em dígitos; celular do Brasil sem DDI (10 ou 11 dígitos) ganha o 55.
+const normNumero = v => {
+    const d = String(v || '').replace(/\D/g, '');
+    return (d.length === 10 || d.length === 11) ? `55${d}` : d;
+};
+// O WhatsApp às vezes usa o celular brasileiro sem o 9 (55 DD 8 dígitos): aceita as duas formas.
+const variantesNumero = d => {
+    const out = new Set([d]);
+    const m = /^55(\d{2})(9?)(\d{8})$/.exec(d);
+    if (m) { out.add(`55${m[1]}${m[3]}`); out.add(`55${m[1]}9${m[3]}`); }
+    return [...out];
+};
+// Regras de entrada: o que foi salvo no painel vale mais que as variáveis de ambiente.
+const entradaCfg = () => {
+    const e = config?.entrada && typeof config.entrada === 'object' ? config.entrada : null;
+    const numeros = (e ? e.numeros : INBOUND_ALLOWED) || [];
+    return {
+        origem: e ? 'painel' : 'ambiente',
+        modo: e?.modo === 'todos' ? 'todos' : (e?.modo === 'desligado' ? 'desligado' : 'lista'),
+        numeros: [...new Set(numeros.map(normNumero).filter(Boolean))],
+        grupos: e ? e.grupos === true : INBOUND_ALLOW_GROUPS,
+        webhookConfigurado: Boolean(INBOUND_WEBHOOK_URL)
+    };
+};
+const normEntrada = e => {
+    const v = e && typeof e === 'object' ? e : {};
+    const nums = Array.isArray(v.numeros) ? v.numeros : String(v.numeros || '').split(/[\s,;]+/);
+    return { modo: ['todos', 'desligado'].includes(v.modo) ? v.modo : 'lista', numeros: [...new Set(nums.map(normNumero).filter(d => d.length >= 8))].slice(0, 50), grupos: v.grupos === true };
+};
 let lastInboundRejectLogAt = 0;
 async function forwardInbound(msg, text) {
-    if (!INBOUND_WEBHOOK_URL || !INBOUND_ALLOWED.length) return;
+    if (!INBOUND_WEBHOOK_URL) return;
+    const regra = entradaCfg();
+    if (regra.modo === 'desligado') return;
     const fromJid = msg.key?.remoteJid || '';
     const isGroup = fromJid.endsWith('@g.us');
-    if (isGroup && !INBOUND_ALLOW_GROUPS) return;
+    if (isGroup && !regra.grupos) return;
     if (fromJid === 'status@broadcast' || fromJid.endsWith('@newsletter')) return;
     const ids = senderDigits(msg);
-    if (!ids.some(d => INBOUND_ALLOWED.includes(d))) {
+    const permitidos = new Set(regra.numeros.flatMap(variantesNumero));
+    if (regra.modo !== 'todos' && !ids.some(d => permitidos.has(d))) {
         // Registra de vez em quando, para descobrir o LID do seu número sem encher o log.
-        if (DEBUG_SEND && Date.now() - lastInboundRejectLogAt > 60000) { lastInboundRejectLogAt = Date.now(); log('Debug', `Entrada ignorada (remetente fora de INBOUND_ALLOWED_NUMBERS): ${ids.join(',')}`); }
+        if (DEBUG_SEND && Date.now() - lastInboundRejectLogAt > 60000) { lastInboundRejectLogAt = Date.now(); log('Debug', `Entrada ignorada (remetente fora da lista de números): ${ids.join(',')}`); }
         return;
     }
     const raw = msg.message || {};
@@ -1106,8 +1138,18 @@ app.get('/api/status', (req, res) => res.json({
 }));
 app.get('/api/config', (req, res) => res.json(config));
 app.post('/api/config', async (req, res) => {
-    try { config = normCfg(req.body); saveCfg(config); try { await saveCfgRemote(); } catch (e) { log('Erro', 'Supabase', errMsg(e)); } if (botConnected) scheduleAll(); res.json({ ok: true }); }
+    try { const antes = config?.entrada; config = normCfg(req.body); if (antes && !config.entrada) config.entrada = antes; saveCfg(config); try { await saveCfgRemote(); } catch (e) { log('Erro', 'Supabase', errMsg(e)); } if (botConnected) scheduleAll(); res.json({ ok: true }); }
     catch (e) { res.status(500).json({ ok: false, msg: errMsg(e) }); }
+});
+app.get('/api/entrada', (req, res) => res.json({ ok: true, ...entradaCfg() }));
+app.post('/api/entrada', async (req, res) => {
+    try {
+        config = normCfg(config); config.entrada = normEntrada(req.body); saveCfg(config);
+        try { await saveCfgRemote(); } catch (e) { log('Erro', 'Supabase', errMsg(e)); }
+        const r = entradaCfg();
+        log('Config', `Entrada: modo=${r.modo} números=${r.numeros.length} grupos=${r.grupos}`);
+        res.json({ ok: true, ...r });
+    } catch (e) { res.status(500).json({ ok: false, msg: errMsg(e) }); }
 });
 app.post('/api/agendamento', async (req, res) => {
     try {
