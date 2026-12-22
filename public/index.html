@@ -4,6 +4,32 @@
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>WA Bot Baileys — Painel</title>
+<script>
+// Token do painel (usado só quando o servidor tem PANEL_AUTH=true). Fica guardado neste navegador.
+(function () {
+  const orig = window.fetch.bind(window);
+  let asking = null;
+  const ask = () => asking || (asking = Promise.resolve().then(() => {
+    const t = window.prompt('Token do painel:');
+    if (t) localStorage.setItem('panelToken', t.trim());
+    setTimeout(() => { asking = null; }, 1000);
+    return Boolean(t);
+  }));
+  const withToken = o => {
+    const t = localStorage.getItem('panelToken') || '';
+    const h = new Headers((o && o.headers) || {});
+    if (t) h.set('Authorization', 'Bearer ' + t);
+    return Object.assign({}, o || {}, { headers: h });
+  };
+  window.fetch = async function (url, opts) {
+    const u = typeof url === 'string' ? url : (url && url.url) || '';
+    if (!u.startsWith('/api/')) return orig(url, opts);
+    let r = await orig(url, withToken(opts));
+    if (r.status === 401 && await ask()) r = await orig(url, withToken(opts));
+    return r;
+  };
+})();
+</script>
 <link rel="icon" type="image/png" href="/favicon.png"/>
 <link rel="apple-touch-icon" href="/favicon.png"/>
 <script src="https://cdn.tailwindcss.com"></script>

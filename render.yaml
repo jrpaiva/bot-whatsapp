@@ -57,3 +57,13 @@ services:
         value: true
       - key: DELETE_REMOTE_SESSION_ON_AUTH_ERROR
         value: true
+      - key: PANEL_AUTH
+        value: false
+      - key: PANEL_TOKEN
+        sync: false
+      - key: INBOUND_WEBHOOK_URL
+        sync: false
+      - key: INBOUND_WEBHOOK_SECRET
+        sync: false
+      - key: INBOUND_ALLOWED_NUMBERS
+        sync: false
