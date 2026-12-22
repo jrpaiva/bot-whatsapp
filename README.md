@@ -98,3 +98,5 @@ Tudo vem desligado. Sem as variáveis abaixo, o bot funciona igual à versão an
 
 - `enviar_mensagem_contato { numero, mensagem }`: texto para um contato. O `numero` aceita o `chatJid` recebido no webhook.
 - `enviar_audio { destino, audioBase64 | audioUrl, mimetype?, ptt? }`: manda uma mensagem de voz (ogg/opus, `ptt` padrão `true`) para um número, `chatJid`, id de grupo ou nome de grupo. Limite: `AUDIO_SEND_MAX_BYTES` (padrão 5 MB).
+
+Enquanto a IA prepara a resposta, o bot marca a mensagem como lida e mostra "digitando..." (texto) ou "gravando áudio..." (áudio), renovando a cada 8 s até a resposta sair ou até `INBOUND_PRESENCE_MAX_MS` (padrão 90 s). Para desligar: `INBOUND_PRESENCE=false` e/ou `INBOUND_MARK_READ=false`.
