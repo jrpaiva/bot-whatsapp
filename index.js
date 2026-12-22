@@ -57,6 +57,10 @@ const INBOUND_ALLOW_GROUPS = String(process.env.INBOUND_ALLOW_GROUPS || 'false')
 const INBOUND_AUDIO_MAX_BYTES = Number(process.env.INBOUND_AUDIO_MAX_BYTES || 2 * 1024 * 1024);
 const INBOUND_TIMEOUT_MS = Number(process.env.INBOUND_TIMEOUT_MS || 20000);
 const AUDIO_SEND_MAX_BYTES = Number(process.env.AUDIO_SEND_MAX_BYTES || 5 * 1024 * 1024);
+// Enquanto a IA prepara a resposta: "digitando..." (texto) ou "gravando áudio..." (áudio) e marca como lida.
+const INBOUND_PRESENCE = String(process.env.INBOUND_PRESENCE || 'true').toLowerCase() !== 'false';
+const INBOUND_PRESENCE_MAX_MS = Number(process.env.INBOUND_PRESENCE_MAX_MS || 90000);
+const INBOUND_MARK_READ = String(process.env.INBOUND_MARK_READ || 'true').toLowerCase() !== 'false';
 
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '';
@@ -726,6 +730,27 @@ const normEntrada = e => {
     return { modo: ['todos', 'desligado'].includes(v.modo) ? v.modo : 'lista', numeros: [...new Set(nums.map(normNumero).filter(d => d.length >= 8))].slice(0, 50), grupos: v.grupos === true };
 };
 let lastInboundRejectLogAt = 0;
+// jid -> intervalo que renova a presença (o WhatsApp apaga o "digitando..." sozinho em ~10 s).
+const presencaAtiva = new Map();
+function iniciarPresenca(jid, tipo) {
+    if (!INBOUND_PRESENCE || !jid) return;
+    pararPresenca(jid, false);
+    const estado = tipo === 'audio' ? 'recording' : 'composing';
+    const ate = Date.now() + INBOUND_PRESENCE_MAX_MS;
+    const enviar = () => { if (client) client.sendPresenceUpdate(estado, jid).catch(() => {}); };
+    enviar();
+    const timer = setInterval(() => (Date.now() > ate || !client) ? pararPresenca(jid) : enviar(), 8000);
+    timer.unref?.();
+    presencaAtiva.set(jid, timer);
+}
+function pararPresenca(jid, avisar = true) {
+    const timer = presencaAtiva.get(jid);
+    if (!timer) return;
+    clearInterval(timer);
+    presencaAtiva.delete(jid);
+    if (avisar && client) client.sendPresenceUpdate('paused', jid).catch(() => {});
+}
+
 async function forwardInbound(msg, text) {
     if (!INBOUND_WEBHOOK_URL) return;
     const regra = entradaCfg();
@@ -751,6 +776,8 @@ async function forwardInbound(msg, text) {
         timestamp: Number(msg.messageTimestamp || 0) || Math.floor(Date.now() / 1000),
         tipo: audio ? 'audio' : 'texto', texto: text || ''
     };
+    if (INBOUND_MARK_READ && client && msg.key) client.readMessages([msg.key]).catch(() => {});
+    if (!isGroup) iniciarPresenca(fromJid, payload.tipo);
     if (audio) {
         const size = Number(audio.fileLength || 0);
         payload.audio = { mimetype: audio.mimetype || 'audio/ogg; codecs=opus', segundos: Number(audio.seconds || 0), ptt: audio.ptt === true, bytes: size };
@@ -766,7 +793,10 @@ async function forwardInbound(msg, text) {
     }
     const headers = { 'Content-Type': 'application/json' };
     if (INBOUND_WEBHOOK_SECRET) headers['X-Webhook-Secret'] = INBOUND_WEBHOOK_SECRET;
-    const r = await fetch(INBOUND_WEBHOOK_URL, { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(INBOUND_TIMEOUT_MS) });
+    let r;
+    try { r = await fetch(INBOUND_WEBHOOK_URL, { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(INBOUND_TIMEOUT_MS) }); }
+    catch (e) { pararPresenca(fromJid); throw e; }
+    if (!r.ok) pararPresenca(fromJid); // n8n fora do ar: não deixar "digitando..." à toa
     log('Bot', `Entrada encaminhada ao webhook (${payload.tipo}) — HTTP ${r.status}`);
     r.body?.cancel?.().catch?.(() => {});
 }
@@ -1011,6 +1041,7 @@ async function enviarContato(numero, mensagem) {
     if (!msg) throw new Error('Mensagem vazia');
     const { jid, nome } = await resolveDestino(numero);
     if (jid.endsWith('@g.us')) throw new Error('Para grupos use enviar_mensagem_teste');
+    pararPresenca(jid, false);
     const sent = await sendWithRetry(jid, { text: msg }, 'envio contato');
     log('WhatsApp', `Mensagem enviada para contato ${nome} — ${msg.length} caracteres`);
     return { ok: true, destino: jid, id: sent?.key?.id || '' };
@@ -1029,6 +1060,7 @@ async function enviarAudio(a) {
     if (!buf.length) throw new Error('Áudio vazio');
     if (buf.length > AUDIO_SEND_MAX_BYTES) throw new Error(`Áudio maior que ${AUDIO_SEND_MAX_BYTES} bytes`);
     const { jid, nome } = await resolveDestino(a.destino);
+    pararPresenca(jid, false);
     const sent = await sendWithRetry(jid, { audio: buf, mimetype: String(a.mimetype || 'audio/ogg; codecs=opus'), ptt: a.ptt !== false }, 'envio áudio');
     log('WhatsApp', `Áudio enviado para ${nome} — ${buf.length} bytes`);
     return { ok: true, destino: jid, bytes: buf.length, id: sent?.key?.id || '' };
@@ -1072,7 +1104,7 @@ const handleMcp = async payload => {
     if (!payload || typeof payload !== 'object') return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Inválido' } };
     const id = payload.id ?? null;
     try {
-        if (payload.method === 'initialize') return { jsonrpc: '2.0', id, result: { protocolVersion: payload.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'bot-whatsapp-mcp-baileys', version: '4.1.0' } } };
+        if (payload.method === 'initialize') return { jsonrpc: '2.0', id, result: { protocolVersion: payload.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'bot-whatsapp-mcp-baileys', version: '4.2.0' } } };
         if (payload.method === 'notifications/initialized') return null;
         if (payload.method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: mcpTools() } };
         if (payload.method === 'tools/call') { const r = await callMcp(payload.params.name, payload.params.arguments); return { jsonrpc: '2.0', id, result: mcpR(r) }; }
