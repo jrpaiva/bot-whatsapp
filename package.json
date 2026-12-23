@@ -1,6 +1,6 @@
 {
   "name": "whatsapp-bot-lembretes-baileys-render",
-  "version": "4.2.0-presenca",
+  "version": "4.2.1",
   "description": "Bot WhatsApp Baileys para Render 512 MB com painel Tailwind, logs robustos, backup reduzido e correção de sessão Signal/LID",
   "main": "index.js",
   "scripts": {

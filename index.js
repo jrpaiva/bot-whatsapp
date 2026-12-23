@@ -416,19 +416,51 @@ async function hardResetSession(reason = 'reset') {
     setState('qr', 'Sessão limpa. Escaneie o QR novamente.');
     if (!shuttingDown) setTimeout(() => iniciarBot().catch(e => log('Erro', 'Reiniciar após reset', errMsg(e))), 500).unref?.();
 }
+// unzipper.Extract emite 'close' antes de gravar tudo (só ~metade dos arquivos chegava ao disco),
+// o que deixava a sessão sem as chaves das conversas. Aqui cada arquivo é gravado e conferido.
+async function extrairZip(arquivo, destino) {
+    const raiz = path.resolve(destino);
+    const zip = await unzipper.Open.file(arquivo);
+    const entradas = zip.files.filter(f => f.type === 'File');
+    for (const f of entradas) {
+        const alvo = path.resolve(raiz, f.path);
+        if (!alvo.startsWith(raiz + path.sep)) throw new Error(`Caminho inválido no backup: ${f.path}`);
+        mkdir(path.dirname(alvo));
+        await fs.promises.writeFile(alvo, await f.buffer());
+    }
+    const gravados = entradas.filter(f => fs.existsSync(path.resolve(raiz, f.path))).length;
+    if (gravados !== entradas.length) throw new Error(`Backup extraído pela metade: ${gravados}/${entradas.length} arquivos`);
+    return entradas.length;
+}
 const restoreSessionRemote = async () => {
     reqSup();
+    const antes = { estado: botState, status: botStatus };
     restarting = true;
     setState('restoring', 'Restaurando sessão...');
     const tmp = `/tmp/baileys_res_${Date.now()}.zip`;
+    const novo = `${AUTH_DIR}.restaurando`;
     log('Sessão', 'Baixando do Supabase...');
     const { data, error } = await supabase.storage.from(SUPABASE_BUCKET).download(SUPABASE_SESSION_PATH);
     if (error) throw error;
     await fs.promises.writeFile(tmp, Buffer.from(await data.arrayBuffer()));
-    await pararBot(true);
-    await rmrf(AUTH_DIR);
-    await new Promise((res, rej) => { fs.createReadStream(tmp).pipe(unzipper.Extract({ path: AUTH_DIR })).on('close', res).on('error', rej); });
+    let total = 0;
+    try {
+        await rmrf(novo);
+        total = await extrairZip(tmp, novo);
+        if (!fs.existsSync(path.join(novo, 'creds.json'))) throw new Error('Backup sem creds.json');
+    } catch (e) {
+        await fs.promises.rm(novo, { recursive: true, force: true }).catch(() => {});
+        await fs.promises.rm(tmp, { force: true }).catch(() => {});
+        restarting = false;
+        setState(antes.estado, antes.status);
+        throw e; // a sessão atual continua intacta
+    }
     await fs.promises.rm(tmp, { force: true });
+    await pararBot(true);
+    await fs.promises.rm(AUTH_DIR, { recursive: true, force: true });
+    await fs.promises.rename(novo, AUTH_DIR);
+    lastSessionBackupHash = await hashDirFiles(AUTH_DIR); // igual ao backup: não precisa reenviar
+    log('Sessão', `Sessão restaurada — ${total} arquivos`);
     await loadCfgRemote();
     config = loadCfg();
     await iniciarBot();
@@ -1104,7 +1136,7 @@ const handleMcp = async payload => {
     if (!payload || typeof payload !== 'object') return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Inválido' } };
     const id = payload.id ?? null;
     try {
-        if (payload.method === 'initialize') return { jsonrpc: '2.0', id, result: { protocolVersion: payload.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'bot-whatsapp-mcp-baileys', version: '4.2.0' } } };
+        if (payload.method === 'initialize') return { jsonrpc: '2.0', id, result: { protocolVersion: payload.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'bot-whatsapp-mcp-baileys', version: '4.2.1' } } };
         if (payload.method === 'notifications/initialized') return null;
         if (payload.method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: mcpTools() } };
         if (payload.method === 'tools/call') { const r = await callMcp(payload.params.name, payload.params.arguments); return { jsonrpc: '2.0', id, result: mcpR(r) }; }
